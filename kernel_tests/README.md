@@ -14,6 +14,14 @@
 | `test_case15.py` | case15 `moe_unpermute_mask_fwd` 测试（e-5 容差口径） |
 | `test_case17.py` | case17 `moe_permute_with_mask_map` 测试（bf16/fp32 位等比口径） |
 | `test_case20.py` | case20 `mla_rope_fwd_kv` 测试（e-5 容差口径） |
+| `test_case40.py` | case40 `mla_rope_fwd_q` 测试（1e-2/1e-1 容差口径） |
+| `test_case42.py` | case42 `triton_to_copy_cat` 测试（1e-2/1e-1 容差口径） |
+| `test_case43.py` | case43 `triton_to_copy_mul_silu` 测试（1e-2/1e-1 容差口径） |
+| `test_case46.py` | case46 `swiglu_fwd` 测试（1e-2/1e-1 容差口径） |
+| `test_case47.py` | case47 `swiglu_bwd` 测试（1e-2/1e-1 容差口径） |
+| `test_case48.py` | case48 `ternary_select` 测试（1e-2/1e-1 容差口径） |
+| `test_case49.py` | case49 `log_fp32` 测试（1e-2/1e-1 容差口径） |
+| `test_case51.py` | case51 `exp_fp32` 测试（1e-2/1e-1 容差口径） |
 | `results/` | 运行时自动创建；存放逐次计时样本与判定 JSON（属产物，不入库） |
 
 > 被测程序（eager PyTorch reference + 真实形状输入构造器，固定 seed 可复现）**不随本目录**：
@@ -29,24 +37,41 @@
   各 case 输入：case06 `k_ag(2,65536,16,192)+v_ag(2,65536,16,128)+idx(2)`；
   case12 `routing_map(16384,320) bool`；case15 `pin(86016,8192) bf16 + row_id_map(320,16384) int64`；
   case17 `x(16384,8192) bf16 + row_id_map(16384,320) int64 + probs(16384,320) fp32`；
-  case20 `kv(16384,1,128,256) + k_pos_emb(16384,1,1,64) + cos/sin(16384,1,1,64)`。
+  case20 `kv(16384,1,128,256) + k_pos_emb(16384,1,1,64) + cos/sin(16384,1,1,64)`；
+  case40 `q(16384,1,128,192) bf16 + cos/sin(16384,1,1,64)`；
+  case42 `a(44972480,) bf16 + b(44972480,) bf16`；
+  case43 `x(41597184,) bf16 + y(41597184,) bf16`；
+  case46 `x(16384,5120) bf16`；
+  case47 `dout(16384,2560) bf16 + x(16384,5120) bf16`；
+  case48 `cond(1310720,) bool + a/b(1310720,) fp32`；
+  case49 `x(1310720,) fp32`；case51 `x(1310720,) fp32`。
 
 ## 测试条件
 
 - 硬件/栈：MTT S5000，PyTorch + torch_musa（`setup.py build_ext --inplace` 编译环境）。
-- 精度口径：`allclose(atol=rtol=1e-5)`（输入经 `.float()` 后比较，形状先逐一核对）；case12/17 因语义为
-  整数索引图 / 纯位拷贝，额外要求 `torch.equal` 逐位一致。
-- 性能口径（isolated）：25 次 warmup + 50 次计时 reps；每次 rep 前 `synchronize` + 256MB L2 冲刷；
-  Event 对计时，取 50 次**中位数**。
-- 达标判定（VERDICT）：精度通过 **且** kernel 中位数快于 profiler 真实平均
-  （case06 3.64 / case12 4.24 / case15 3.27 / case17 3.11 / case20 2.09 ms）。脚本以退出码 0=PASS、1=FAIL 返回。
+- 精度口径（case06–case20）：`allclose(atol=rtol=1e-5)`（输入经 `.float()` 后比较，形状先逐一核对）；
+  case12/17 因语义为整数索引图 / 纯位拷贝，额外要求 `torch.equal` 逐位一致。
+- 精度口径（case40–case51）：`allclose(rtol=1e-2, atol=1e-1)`，即 1188B 套件容差；
+  bf16 算子无法满足 1e-5。逐位等状态一并打印，但不作为判定条件。
+- 性能口径（case06–case20，isolated）：25 次 warmup + 50 次计时 reps；每次 rep 前 `synchronize`
+  + 256MB L2 冲刷；Event 对计时，取 50 次**中位数**。
+- 性能口径（case40–case51，批量窗口）：25 次 warmup，随后 3 个计时窗口各 100 次调用，
+  取三个窗口每调用均值的**中位数**。与官方 `benchmark_cases` 口径一致（批量循环，
+  而非逐次 sync + L2 冲刷——后者会把每次 launch 的 host 侧开销计入）。
+- 达标判定（VERDICT）：
+  - case06–case20：精度通过 **且** kernel 中位数快于 profiler 真实平均
+    （case06 3.64 / case12 4.24 / case15 3.27 / case17 3.11 / case20 2.09 ms）。
+  - case40–case51：精度通过 **且** kernel 中位数快于 PyTorch reference 中位数；
+    profiler 平均仅作信息打印（它是 trace 推导值，非同进程实测）。
+  - 脚本以退出码 0=PASS、1=FAIL 返回。
 
 ## 测试步骤
 
 ```bash
 cd kernel_tests
-python3 test_case06.py        # 单算子复现（其余 4 个同理：test_case12/15/17/20）
-for t in test_case06 test_case12 test_case15 test_case17 test_case20; do python3 $t.py; done   # 全量
+python3 test_case06.py        # 单算子复现（其余同理：test_case12/15/17/20/40/42/43/46/47/48/49/51）
+for t in test_case06 test_case12 test_case15 test_case17 test_case20; do python3 $t.py; done   # 第一批全量
+for t in test_case40 test_case42 test_case43 test_case46 test_case47 test_case48 test_case49 test_case51; do python3 $t.py; done   # 第二批全量
 
 # 若 case 文件不在 ../kernel_cases（例如只拉了 kernel_tests），显式指定目录：
 KERNEL_CASES_DIR=/path/to/case_dir python3 test_case06.py
@@ -56,11 +81,13 @@ KERNEL_CASES_DIR=/path/to/case_dir python3 test_case06.py
 
 ## 测试输出
 
-屏幕摘要（每算子一块）：输入形状、精度结果（eps@1e-5 / 逐位等 / max|diff|）、
-reference 与 kernel 的中位耗时、**vs profiler 与 vs reference 加速比**、VERDICT。
-同时写盘 `results/test_caseNN.json`：逐次 50 条计时样本 + 全部判定键值，可据此自行汇总性能表格。
+屏幕摘要（每算子一块）：输入形状、精度结果（容差 / 逐位等 / max|diff|）、
+reference 与 kernel 的中位耗时、**vs reference 与 vs profiler 加速比**、VERDICT。
+同时写盘 `results/test_caseNN.json`：逐窗口计时样本 + 全部判定键值，可据此自行汇总性能表格。
 
 ## 预期结果（提交时实测）
+
+### 第一批（isolated 口径）
 
 | case | 精度@1e-5 | kernel (ms) | vs profiler | vs reference |
 |---|---|---|---|---|
@@ -70,6 +97,19 @@ reference 与 kernel 的中位耗时、**vs profiler 与 vs reference 加速比*
 | case17 | ✅ 位等比 | 2.560 | 1.22x | 3.58x |
 | case20 | ✅ 逐位等 | 2.031 | 1.03x | 1.66x |
 
+### 第二批（批量窗口口径）
+
+| case | 精度@1e-2/1e-1 | kernel (ms) | reference (ms) | vs reference |
+|---|---|---|---|---|
+| case40 | ✅ max\|diff\|=1.6e-02 | 1.8445 | 7.3508 | 3.99x |
+| case42 | ✅ 逐位等 | 0.4837 | 1.0240 | 2.12x |
+| case43 | ✅ max\|diff\|=6.3e-02 | 0.1909 | 0.3013 | 1.58x |
+| case46 | ✅ max\|diff\|=6.3e-02 | 0.4624 | 0.4890 | 1.06x |
+| case47 | ✅ max\|diff\|=6.3e-02 | 0.8565 | 1.8914 | 2.21x |
+| case48 | ✅ 逐位等 | 0.0094 | 0.0142 | 1.51x |
+| case49 | ✅ max\|diff\|=9.5e-07 | 0.0094 | 0.0109 | 1.15x |
+| case51 | ✅ max\|diff\|=7.6e-06 | 0.0069 | 0.0110 | 1.60x |
+
 注：case15 的微小差异来自 reference 侧 fp32 `index_add_` 累加顺序的逐次非确定（1 个 bf16 LSB）；
 case20 加速余量小系训练 kernel 已贴 HBM 带宽极限（约 1.16 TB/s）所致。不同机器/驱动下
-绝对耗时会有正常漂移，但精度判定与"快于 profiler"结论应保持一致。
+绝对耗时会有正常漂移，但精度判定与"快于 reference"结论应保持一致。
