@@ -1,6 +1,6 @@
 # 1188B 真实算子优化 kernel 关键信息总结
 
-目前有 13 个 1188B 训练热点算子的 MUSA 优化 kernel。每个子目录含且仅含 4 个源文件：
+目前有 20 个 1188B 训练热点算子的 MUSA 优化 kernel。每个子目录含且仅含 4 个源文件：
 `binding.cpp`（pybind 绑定）/ `kernel.mu`（MUSA 设备核）/ `kernel.py`（`kernel_function` 入口）/ `setup.py`（torch_musa 扩展编译）。
 
 ## 性能与精度（验收实测）
@@ -39,13 +39,51 @@
 > （25 warmup + 3×100 次调用，取三个窗口每调用均值的**中位数**），与第一批的 isolated
 > 口径不同，两表数值不可直接横向比较。
 
+### 第三批：case52–case58
+
+| case | 算子 | dtype | reference (ms) | **本 kernel (ms)** | vs reference | 精度 |
+|---|---|---|---|---|---|---|
+| case52_add_scalar_fp32 | `x + 1.0` | fp32 | 0.0183 | **0.0066** | **2.75x** | ✅ 逐位等 |
+| case53_pow_fp32 | `torch.pow(x, 2.0)` | fp32 | 0.0113 | **0.0068** | **1.66x** | ✅ 逐位等 |
+| case54_mul_scalar_fp32 | `x * 2.0` | fp32 | 0.0140 | **0.0073** | **1.93x** | ✅ 逐位等 |
+| case55_cast_long_to_fp32 | `x.float()` | int64→fp32 | 0.0124 | **0.0078** | **1.60x** | ✅ 逐位等 |
+| case56_identity_u8 | `x.clone()` | uint8 | 0.0124 | **0.0064** | **1.95x** | ✅ 逐位等 |
+| case57_identity_long | `x.clone()` | int64 | 0.0130 | **0.0096** | **1.35x** | ✅ 逐位等 |
+| case58_truediv_uncontig_fp32 | `x / 2.0`（非连续转置视图） | fp32 | 0.0115 | **0.0066** | **1.74x** | ✅ 逐位等 |
+
+> 第三批与第二批同为批量窗口口径（25 warmup + 5 blocks × 3 windows × 100 次调用，
+> 交错测量取中位数），两批可横向比较。
+>
+> **口径说明（必读）**：这 7 个算子在归档 `metrics.json` 中的 `vs_seed` 全部为
+> `1.0000`，即归档的“优化 kernel”与 seed kernel 是同一份实现——它们**不是**优化
+> 收益，而是 seed 质量本身就已快于 eager PyTorch。上表 `vs reference` 是本仓库
+> 同进程实测值，与归档 `vs_pytorch` 的对照如下：
+>
+> | case | 归档 vs_pytorch | 本仓库实测 vs reference | 一致性 |
+> |---|---:|---:|---|
+> | case52 | 1.0001 | 2.75x | ❌ 不一致（见下） |
+> | case53 | 2.0141 | 1.66x | ✅ 同量级 |
+> | case54 | 1.2583 | 1.93x | ✅ 同量级 |
+> | case55 | 1.2288 | 1.60x | ✅ 同量级 |
+> | case56 | 2.2674 | 1.95x | ✅ 同量级 |
+> | case57 | 1.4923 | 1.35x | ✅ 同量级 |
+> | case58 | 1.7552 | 1.74x | ✅ 一致 |
+>
+> case52（归档 `ew30_add_scalar_fp32`）的归档绝对耗时 `best_time_ms = 313.63 ms`
+> 是**异常值**：8192 个 fp32 元素（64 KiB）不可能耗时 313 ms，且其
+> `vs_pytorch = 1.00009` 说明归档时两侧基本打平。本仓库同进程实测为 reference
+> 0.0183 ms / kernel 0.0066 ms（2.75x），与“纯 launch 开销主导”的预期相符。
+> 因此 case52 的归档加速比不可采信，以本表实测为准。
+
 ## 形状通用性
 
 - case12 / case17：T/E/H/R 全部运行时推导（R = max(row_id_map)+1），无形状硬编码；
 - case15 / case20：按输入张量运行维度取形；
 - case06：纯位拷贝 kernel，天然形状无关；
 - case40 / case42 / case43 / case46 / case47 / case48 / case49 / case51：按输入张量运行维度取形，
-  元素总数与尾维由 host 侧推导，无固定 batch 假设。
+  元素总数与尾维由 host 侧推导，无固定 batch 假设；
+- case52–case58：按输入张量运行维度取形；case58 额外按 `is_non_overlapping_and_dense()`
+  在“物理连续”与“带 stride 的二维”两条路径间切换，非连续转置视图走后者。
 
 ## 构建与使用
 
