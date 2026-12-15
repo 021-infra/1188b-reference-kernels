@@ -34,10 +34,15 @@ __global__ void silu_mul_bf16_kernel(const uint16_t* __restrict__ x,
         for (int i = 0; i < 8; ++i) {
             float xf = bf16_to_float(xv.h[i]);
             float yf = bf16_to_float(yv.h[i]);
-            float s = xf / (1.0f + expf(-xf));
-            uint16_t sb = float_to_bf16(s);
-            float sf = bf16_to_float(sb);
-            ov.h[i] = float_to_bf16(sf * yf);
+            // torch computes silu as bf16(x * bf16(sigmoid(x))): the sigmoid is
+            // rounded to bf16 before the multiply, and the product is rounded
+            // again.  Reproducing that order is what makes the result bit-exact
+            // against the reference; a single-rounding x/(1+exp(-x)) differs by
+            // up to 6 bf16 ULP.
+            float sig = 1.0f / (1.0f + expf(-xf));
+            float sigr = bf16_to_float(float_to_bf16(sig));
+            float s = bf16_to_float(float_to_bf16(xf * sigr));
+            ov.h[i] = float_to_bf16(s * yf);
         }
         *reinterpret_cast<uint4*>(out + idx) = ov.v;
     } else {
@@ -47,10 +52,10 @@ __global__ void silu_mul_bf16_kernel(const uint16_t* __restrict__ x,
             if (j < n) {
                 float xf = bf16_to_float(x[j]);
                 float yf = bf16_to_float(y[j]);
-                float s = xf / (1.0f + expf(-xf));
-                uint16_t sb = float_to_bf16(s);
-                float sf = bf16_to_float(sb);
-                out[j] = float_to_bf16(sf * yf);
+                float sig = 1.0f / (1.0f + expf(-xf));
+                float sigr = bf16_to_float(float_to_bf16(sig));
+                float s = bf16_to_float(float_to_bf16(xf * sigr));
+                out[j] = float_to_bf16(s * yf);
             }
         }
     }

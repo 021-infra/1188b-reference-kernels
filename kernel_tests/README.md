@@ -14,14 +14,14 @@
 | `test_case15.py` | case15 `moe_unpermute_mask_fwd` 测试（e-5 容差口径） |
 | `test_case17.py` | case17 `moe_permute_with_mask_map` 测试（bf16/fp32 位等比口径） |
 | `test_case20.py` | case20 `mla_rope_fwd_kv` 测试（e-5 容差口径） |
-| `test_case40.py` | case40 `mla_rope_fwd_q` 测试（1e-2/1e-1 容差口径） |
-| `test_case42.py` | case42 `triton_to_copy_cat` 测试（1e-2/1e-1 容差口径） |
-| `test_case43.py` | case43 `triton_to_copy_mul_silu` 测试（1e-2/1e-1 容差口径） |
-| `test_case46.py` | case46 `swiglu_fwd` 测试（1e-2/1e-1 容差口径） |
-| `test_case47.py` | case47 `swiglu_bwd` 测试（1e-2/1e-1 容差口径） |
-| `test_case48.py` | case48 `ternary_select` 测试（1e-2/1e-1 容差口径） |
-| `test_case49.py` | case49 `log_fp32` 测试（1e-2/1e-1 容差口径） |
-| `test_case51.py` | case51 `exp_fp32` 测试（1e-2/1e-1 容差口径） |
+| `test_case40.py` | case40 `mla_rope_fwd_q` 测试（1e-5 容差口径） |
+| `test_case42.py` | case42 `triton_to_copy_cat` 测试（1e-5 容差口径） |
+| `test_case43.py` | case43 `triton_to_copy_mul_silu` 测试（1e-5 容差口径） |
+| `test_case46.py` | case46 `swiglu_fwd` 测试（1e-5 容差口径） |
+| `test_case47.py` | case47 `swiglu_bwd` 测试（1e-5 容差口径） |
+| `test_case48.py` | case48 `ternary_select` 测试（1e-5 容差口径） |
+| `test_case49.py` | case49 `log_fp32` 测试（1e-5 容差口径） |
+| `test_case51.py` | case51 `exp_fp32` 测试（1e-5 容差口径） |
 | `results/` | 运行时自动创建；存放逐次计时样本与判定 JSON（属产物，不入库） |
 
 > 被测程序（eager PyTorch reference + 真实形状输入构造器，固定 seed 可复现）**不随本目录**：
@@ -51,8 +51,10 @@
 - 硬件/栈：MTT S5000，PyTorch + torch_musa（`setup.py build_ext --inplace` 编译环境）。
 - 精度口径（case06–case20）：`allclose(atol=rtol=1e-5)`（输入经 `.float()` 后比较，形状先逐一核对）；
   case12/17 因语义为整数索引图 / 纯位拷贝，额外要求 `torch.equal` 逐位一致。
-- 精度口径（case40–case51）：`allclose(rtol=1e-2, atol=1e-1)`，即 1188B 套件容差；
-  bf16 算子无法满足 1e-5。逐位等状态一并打印，但不作为判定条件。
+- 精度口径（case40–case51）：同样为 `allclose(atol=rtol=1e-5)`。kernel 复刻了 torch 的
+  舍入顺序（bf16 `silu` 按 `bf16(x * bf16(sigmoid(x)))` 两次舍入、RoPE 禁用 FMA 收缩），
+  因此 6 个 bf16 用例全部**逐位相等**；case49/case51 的 fp32 超越函数仅末位 ULP 差异
+  （9.5e-07 / 7.6e-06）。逐位等状态一并打印，但不作为判定条件。
 - 性能口径（case06–case20，isolated）：25 次 warmup + 50 次计时 reps；每次 rep 前 `synchronize`
   + 256MB L2 冲刷；Event 对计时，取 50 次**中位数**。
 - 性能口径（case40–case51，批量窗口）：25 次 warmup，随后 3 个计时窗口各 100 次调用，
@@ -99,16 +101,16 @@ reference 与 kernel 的中位耗时、**vs reference 与 vs profiler 加速比*
 
 ### 第二批（批量窗口口径）
 
-| case | 精度@1e-2/1e-1 | kernel (ms) | reference (ms) | vs reference |
+| case | 精度@1e-5 | kernel (ms) | reference (ms) | vs reference |
 |---|---|---|---|---|
-| case40 | ✅ max\|diff\|=1.6e-02 | 1.8445 | 7.3508 | 3.99x |
-| case42 | ✅ 逐位等 | 0.4837 | 1.0240 | 2.12x |
-| case43 | ✅ max\|diff\|=6.3e-02 | 0.1909 | 0.3013 | 1.58x |
-| case46 | ✅ max\|diff\|=6.3e-02 | 0.4624 | 0.4890 | 1.06x |
-| case47 | ✅ max\|diff\|=6.3e-02 | 0.8565 | 1.8914 | 2.21x |
-| case48 | ✅ 逐位等 | 0.0094 | 0.0142 | 1.51x |
-| case49 | ✅ max\|diff\|=9.5e-07 | 0.0094 | 0.0109 | 1.15x |
-| case51 | ✅ max\|diff\|=7.6e-06 | 0.0069 | 0.0110 | 1.60x |
+| case40 | ✅ 逐位等 | 1.8308 | 7.3211 | 4.00x |
+| case42 | ✅ 逐位等 | 0.4853 | 1.0174 | 2.10x |
+| case43 | ✅ 逐位等 | 0.1876 | 0.2988 | 1.59x |
+| case46 | ✅ 逐位等 | 0.1795 | 0.4886 | 2.72x |
+| case47 | ✅ 逐位等 | 0.8496 | 1.8838 | 2.22x |
+| case48 | ✅ 逐位等 | 0.0094 | 0.0138 | 1.47x |
+| case49 | ✅ max\|diff\|=9.5e-07 | 0.0091 | 0.0107 | 1.18x |
+| case51 | ✅ max\|diff\|=7.6e-06 | 0.0069 | 0.0110 | 1.59x |
 
 注：case15 的微小差异来自 reference 侧 fp32 `index_add_` 累加顺序的逐次非确定（1 个 bf16 LSB）；
 case20 加速余量小系训练 kernel 已贴 HBM 带宽极限（约 1.16 TB/s）所致。不同机器/驱动下

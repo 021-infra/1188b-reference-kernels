@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""test_case43.py - case43 triton_to_copy_mul_silu independent re-test.
+"""test_case43_triton_to_copy_mul_silu.py - case43_triton_to_copy_mul_silu independent re-test.
 
-Precision  : allclose(rtol=1e-2, atol=1e-1) on .float() views. This is the 1188B
-             suite tolerance; bf16 kernels cannot meet 1e-5. Exact equality is
-             reported alongside but is not required.
-Performance: batched windows - 25 warmup calls, then 3 timed blocks of 100 calls,
-             median of the three per-call means. Same shape as the official
-             benchmark_cases harness (a batch loop, not per-call sync + L2 flush,
-             which would charge every launch with host-side overhead).
-Verdict    : precision PASS and kernel median faster than the PyTorch reference.
-             The profiler average is printed for information only: it is a
-             trace-derived number, not a same-process measurement.
-Usage: cd kernel_tests && python3 test_case43.py     (PASS=exit 0 / FAIL=exit 1)
+Precision  : allclose(rtol=1e-5, atol=1e-5) on .float() views, plus exact
+             equality and max|diff| reported.  bf16 silu(x) * y.
+             The kernel reproduces torch's rounding order, so the bf16 cases are
+             bit-exact; the fp32 transcendentals differ only in the last ULP.
+Performance: interleaved_mad_v1 - 5 blocks x 3 windows, alternating
+             reference/kernel order, 25 warmup calls and 100 calls per window.
+             Median of all 15 windows per side, with a MAD envelope on the gain.
+Verdict    : precision PASS and the kernel median faster than the PyTorch
+             reference.  The profiler average is printed for information only:
+             it is a trace-derived number, not a same-process measurement.
+Usage: cd kernel_tests && python3 test_case43_triton_to_copy_mul_silu.py     (PASS=exit 0 / FAIL=exit 1)
 """
 import copy, json, os, statistics, subprocess, sys
 from pathlib import Path
@@ -23,12 +23,13 @@ except ImportError:
     pass
 
 CASE = 'case43_triton_to_copy_mul_silu'
-PROFILER_MS = 1.491021
-RTOL = 1e-2
-ATOL = 1e-1
+PROFILER_MS = 0.1899
+RTOL = 1e-5
+ATOL = 1e-5
 WARMUP = 25
 REPS = 100
 WINDOWS = 3
+BLOCKS = 5
 
 HERE = Path(__file__).resolve().parent
 # case file resolution: KERNEL_CASES_DIR env -> sibling ../kernel_cases
@@ -66,22 +67,47 @@ BE = torch.musa if (hasattr(torch, 'musa') and torch.musa.is_available()) else t
 DEV = torch.device('musa' if BE is torch.musa else 'cuda')
 
 
-def bench(fn, warm=WARMUP, reps=REPS, windows=WINDOWS):
-    """Batched windows: warmup, then `windows` timed blocks of `reps` calls each."""
-    for _ in range(warm):
+def window(fn):
+    """One window: WINDOWS timed blocks of REPS calls -> per-call means."""
+    for _ in range(WARMUP):
         fn()
     BE.synchronize()
     samples = []
-    for _ in range(windows):
+    for _ in range(WINDOWS):
         s = BE.Event(enable_timing=True)
         e = BE.Event(enable_timing=True)
         s.record()
-        for _ in range(reps):
+        for _ in range(REPS):
             fn()
         e.record()
         BE.synchronize()
-        samples.append(s.elapsed_time(e) / reps)
+        samples.append(s.elapsed_time(e) / REPS)
     return samples
+
+
+def mad_bounds(values):
+    """Median +/- 2 * 1.4826 * MAD: the noise envelope, not a confidence interval."""
+    center = statistics.median(values)
+    radius = 2 * 1.4826 * statistics.median(abs(x - center) for x in values)
+    return [center - radius, center + radius]
+
+
+def interleaved(ref_fn, ker_fn):
+    """5 blocks, alternating order, so drift hits both sides equally."""
+    ref_all, ker_all = [], []
+    for block in range(BLOCKS):
+        order = ('ref', 'ker') if block % 2 == 0 else ('ker', 'ref')
+        for role in order:
+            got = window(ref_fn if role == 'ref' else ker_fn)
+            (ref_all if role == 'ref' else ker_all).append(got)
+    ref_s = [x for w in ref_all for x in w]
+    ker_s = [x for w in ker_all for x in w]
+    gains = [100 * (a - b) / a for a, b in zip(ref_s, ker_s)]
+    return {'ref_samples': ref_s, 'ker_samples': ker_s,
+            'ref_med': statistics.median(ref_s),
+            'ker_med': statistics.median(ker_s),
+            'gain_pct': statistics.median(gains),
+            'gain_envelope_pct': mad_bounds(gains)}
 
 
 def _flat(v):
@@ -125,15 +151,8 @@ def main():
         exact_ok &= bool(torch.equal(a, b))
         maxd = max(maxd, (a.float() - b.float()).abs().max().item())
 
-    def r_fn():
-        return model(*ref_inputs)
-
-    def k_fn():
-        return ka.kernel_function(*inputs)
-
-    rts = bench(r_fn)
-    kts = bench(k_fn)
-    rmed, kmed = statistics.median(rts), statistics.median(kts)
+    timing = interleaved(lambda: model(*ref_inputs), lambda: ka.kernel_function(*inputs))
+    rmed, kmed = timing['ref_med'], timing['ker_med']
 
     ok = bool(eps_ok and kmed < rmed)
     print('case    : %s' % CASE)
@@ -141,6 +160,9 @@ def main():
     print('precision: rtol=%g atol=%g -> %s  exact=%s  max|diff|=%.3e'
           % (RTOL, ATOL, 'PASS' if eps_ok else 'FAIL', 'Y' if exact_ok else 'N', maxd))
     print('perf    : reference med %.4f ms | kernel med %.4f ms' % (rmed, kmed))
+    print('gain    : %.2f%%  envelope [%.2f%%, %.2f%%]'
+          % (timing['gain_pct'], timing['gain_envelope_pct'][0],
+             timing['gain_envelope_pct'][1]))
     print('speedup : vs reference %.2fx | vs profiler %.4f ms -> %.2fx (info)'
           % (rmed / kmed, PROFILER_MS, PROFILER_MS / kmed))
     print('VERDICT :', 'PASS' if ok else 'FAIL')
@@ -150,8 +172,12 @@ def main():
                'precision_pass': bool(eps_ok), 'exact_equal': bool(exact_ok),
                'max_abs_diff': maxd, 'reference_med': rmed, 'kernel_med': kmed,
                'vs_reference': rmed / kmed, 'vs_profiler': PROFILER_MS / kmed,
+               'gain_pct': timing['gain_pct'],
+               'gain_envelope_pct': timing['gain_envelope_pct'],
+               'timing_rule': 'interleaved_mad_v1',
                'verdict': 'PASS' if ok else 'FAIL',
-               'ref_samples': rts, 'ka_samples': kts},
+               'ref_samples': timing['ref_samples'],
+               'ka_samples': timing['ker_samples']},
               open(RESULTS / ('test_' + CASE + '.json'), 'w'), indent=1)
     sys.exit(0 if ok else 1)
 

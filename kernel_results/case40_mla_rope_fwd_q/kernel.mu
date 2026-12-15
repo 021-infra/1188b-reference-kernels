@@ -69,8 +69,12 @@ __global__ void rotary_q_kernel(
         float c2 = sc[32 + j];
         float s2 = ss[32 + j];
         __syncthreads();
-        float left = x1 * c1 - x2 * s1;
-        float right = x2 * c2 + x1 * s2;
+        // Explicit round-to-nearest intrinsics keep the compiler from
+        // contracting these into FMAs.  torch evaluates x1*c1 and x2*s1 as two
+        // separately rounded fp32 products, so an FMA (which keeps the full
+        // product) lands on a different bf16 value for ~0.0006% of elements.
+        float left = __fsub_rn(__fmul_rn(x1, c1), __fmul_rn(x2, s1));
+        float right = __fadd_rn(__fmul_rn(x2, c2), __fmul_rn(x1, s2));
         int64_t out1_off = base_off + (int64_t)(K_DIM + j) * stride_q3;
         int64_t out2_off = base_off + (int64_t)(K_DIM + 32 + j) * stride_q3;
         q[out1_off] = float_to_bf16(left);

@@ -61,7 +61,9 @@ __global__ void swiglu_bwd_kernel(const uint16_t* __restrict__ dout,
             float tmp4 = round_bf16(dv * uv);
             float tmp5 = round_bf16(tmp4 * sig);
             float dgate = round_bf16(tmp5 * tmp3);
-            float silu = round_bf16(gv * sig_f);
+            // torch's silu multiplies by the *bf16-rounded* sigmoid, not the
+            // fp32 one; using sig_f here costs up to 6 bf16 ULP.
+            float silu = round_bf16(gv * sig);
             float dup = round_bf16(dv * silu);
             o1.h[i] = float_to_bf16(dgate);
             o2.h[i] = float_to_bf16(dup);
@@ -83,7 +85,7 @@ __global__ void swiglu_bwd_kernel(const uint16_t* __restrict__ dout,
             float tmp4 = round_bf16(dv * uv);
             float tmp5 = round_bf16(tmp4 * sig);
             float dgate = round_bf16(tmp5 * tmp3);
-            float silu = round_bf16(gv * sig_f);
+            float silu = round_bf16(gv * sig);
             float dup = round_bf16(dv * silu);
             out_gate[col] = float_to_bf16(dgate);
             out_up[col] = float_to_bf16(dup);
