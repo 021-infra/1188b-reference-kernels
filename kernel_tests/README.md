@@ -137,8 +137,7 @@ reference 与 kernel 的中位耗时、**vs reference 与 vs profiler 加速比*
 | case58 | ✅ 逐位等 | 0.0066 | 0.0115 | 1.74x |
 
 注：第三批 7 例全部逐位相等。这 7 例在归档中 `vs_seed = 1.0000`（归档 kernel 即
-seed kernel），因此上表是“seed 质量 vs eager PyTorch”，**不是**优化收益；case52 的
-归档绝对耗时 313.63 ms 为异常值，不可采信（详见 `../kernel_results/README.md`）。
+seed kernel），因此上表是“seed 质量 vs eager PyTorch”，**不是**优化收益。
 
 注：case15 的微小差异来自 reference 侧 fp32 `index_add_` 累加顺序的逐次非确定（1 个 bf16 LSB）；
 case20 加速余量小系训练 kernel 已贴 HBM 带宽极限（约 1.16 TB/s）所致。不同机器/驱动下
